@@ -3,8 +3,10 @@ generate_motivation.py
 ======================
 Generates a daily JEE motivation image:
   1. Groq writes a high-quality quote (English / Hinglish, no attribution, no branding)
-  2. Pillow renders it on a gradient background with the Montserrat font
-  3. Saves to motivation_images/ folder
+  2. Fetches a random IIT Roorkee campus photo from Wikimedia Commons (free-licensed images)
+     and uses it as the card background. If that fails, a gradient background is used.
+  3. Pillow renders the quote on top with the Montserrat font (photo credit in the footer)
+  4. Saves to motivation_images/ folder
 
 Needs in the repo root (next to this file):
   Montserrat-Bold.ttf        (required)
@@ -15,11 +17,13 @@ Usage:
   python generate_motivation.py              # today's image
   python generate_motivation.py --preview 6  # 6 samples
   python generate_motivation.py --category comeback_after_failure
+  python generate_motivation.py --no-photo   # plain gradient background
 """
 
-import os, sys, json, random, argparse
+import os, sys, json, random, argparse, re, io, html
 from datetime import date
 from pathlib import Path
+import requests
 from groq import Groq
 from PIL import Image, ImageDraw, ImageFont
 
@@ -39,7 +43,23 @@ OUTPUT_DIR.mkdir(exist_ok=True)
 IMG_W, IMG_H = 1080, 1080
 
 # Filled in by generate_today() so the caller can log / email the quote text
-LAST_QUOTE = ""
+LAST_QUOTE        = ""
+LAST_PHOTO_CREDIT = ""     # non-empty when a campus photo was used
+
+# ─── IIT ROORKEE CAMPUS PHOTO (Wikimedia Commons) ─────────────────────────────
+# Images come from Wikimedia Commons (free licences: CC BY / CC BY-SA / public domain).
+# The photographer + licence are printed in the card footer as attribution.
+
+USE_CAMPUS_PHOTO = True                       # False = always use the gradient background
+CAMPUS_CATEGORY  = "Category:IIT Roorkee"
+COMMONS_API      = "https://commons.wikimedia.org/w/api.php"
+COMMONS_HEADERS  = {
+    "User-Agent": "LakshyaJEEBot/1.0 (JEE mentorship automation; github.com/greedycoder25/lakshya-polls)"
+}
+SENT_CAMPUS_FILE = Path("sent_campus_photos.json")   # remembers photos already posted
+
+_BAD_TITLE  = re.compile(r"logo|map|flag|emblem|seal|diagram|signature|certificate|poster|stamp|egret|bird", re.I)
+_BAD_SUBCAT = re.compile(r"alumni|people|faculty|student|persons|portrait|logo", re.I)
 
 # ─── PALETTES ─────────────────────────────────────────────────────────────────
 # (top_color, bottom_color, accent_color, text_color)
@@ -281,18 +301,196 @@ def wrap_text(text, font, draw, max_w):
     return result
 
 
+# ─── CAMPUS PHOTO FETCHING ────────────────────────────────────────────────────
+
+_IMG_PROPS = {"prop": "imageinfo", "iiprop": "url|size|mime|extmetadata", "iiurlwidth": 1400}
+
+
+def _commons_get(params: dict) -> dict:
+    base = {"format": "json", "formatversion": "2"}
+    r = requests.get(COMMONS_API, params={**base, **params}, headers=COMMONS_HEADERS, timeout=20)
+    r.raise_for_status()
+    return r.json()
+
+
+def _files_from_pages(data: dict) -> list:
+    out = []
+    for page in data.get("query", {}).get("pages", []):
+        infos = page.get("imageinfo") or []
+        if infos:
+            out.append({"title": page.get("title", ""), "info": infos[0]})
+    return out
+
+
+def _query_all(params: dict, max_pages: int = 3) -> list:
+    """Run a Commons query, following 'continue' tokens (imageinfo is capped at 50 per request)."""
+    out, cont = [], {}
+    for _ in range(max_pages):
+        data = _commons_get({**params, **cont})
+        out += _files_from_pages(data)
+        cont = data.get("continue")
+        if not cont:
+            break
+    return out
+
+
+def _category_files(category: str) -> list:
+    return _query_all({
+        "action": "query", "generator": "categorymembers",
+        "gcmtitle": category, "gcmtype": "file", "gcmlimit": 50, **_IMG_PROPS,
+    })
+
+
+def _subcategories(category: str) -> list:
+    data = _commons_get({
+        "action": "query", "list": "categorymembers",
+        "cmtitle": category, "cmtype": "subcat", "cmlimit": 50,
+    })
+    return [m.get("title", "") for m in data.get("query", {}).get("categorymembers", [])]
+
+
+def _search_files(term: str) -> list:
+    return _query_all({
+        "action": "query", "generator": "search",
+        "gsrsearch": term, "gsrnamespace": 6, "gsrlimit": 50, **_IMG_PROPS,
+    })
+
+
+def _is_usable(item: dict) -> bool:
+    info = item["info"]
+    if info.get("mime") not in ("image/jpeg", "image/png"):
+        return False
+    if (info.get("width") or 0) < 900 or (info.get("height") or 0) < 600:
+        return False
+    if _BAD_TITLE.search(item["title"]):
+        return False
+    return True
+
+
+def _campus_pool() -> list:
+    items = []
+    try:
+        items += _category_files(CAMPUS_CATEGORY)
+    except Exception as e:
+        print(f"[WARN] Commons category fetch failed: {e}")
+    try:
+        subs = [s for s in _subcategories(CAMPUS_CATEGORY) if not _BAD_SUBCAT.search(s)]
+        for sub in subs[:6]:
+            items += _category_files(sub)
+    except Exception as e:
+        print(f"[WARN] Commons subcategory fetch failed: {e}")
+    if len(items) < 8:
+        try:
+            items += _search_files("IIT Roorkee campus")
+        except Exception as e:
+            print(f"[WARN] Commons search failed: {e}")
+
+    unique = {}
+    for it in items:
+        if it["title"] and it["title"] not in unique and _is_usable(it):
+            unique[it["title"]] = it
+    return sorted(unique.values(), key=lambda x: x["title"])
+
+
+def _clean_meta(value, maxlen=60) -> str:
+    value = re.sub(r"<[^>]+>", "", value or "")
+    value = html.unescape(value)
+    value = re.sub(r"\s+", " ", value).strip()
+    return value[:maxlen]
+
+
+def _load_sent_campus() -> list:
+    try:
+        return list(json.loads(SENT_CAMPUS_FILE.read_text()).get("sent", []))
+    except Exception:
+        return []
+
+
+def _save_sent_campus(sent: list):
+    try:
+        SENT_CAMPUS_FILE.write_text(json.dumps({"sent": sent[-200:]}, ensure_ascii=False, indent=2))
+    except Exception as e:
+        print(f"[WARN] Could not save {SENT_CAMPUS_FILE}: {e}")
+
+
+def mark_campus_photo_sent(title: str):
+    sent = _load_sent_campus()
+    if title not in sent:
+        sent.append(title)
+    _save_sent_campus(sent)
+
+
+def fetch_campus_photo():
+    """
+    Picks a random, not-yet-used IIT Roorkee photo from Wikimedia Commons.
+    Returns {"image": PIL.Image, "credit": str, "title": str} or None on any failure.
+    """
+    try:
+        pool = _campus_pool()
+        print(f"      Found {len(pool)} usable campus photos on Commons")
+        if not pool:
+            return None
+
+        sent  = set(_load_sent_campus())
+        fresh = [p for p in pool if p["title"] not in sent]
+        if not fresh:                       # everything used once — start a new cycle
+            _save_sent_campus([])
+            fresh = pool
+        item = random.choice(fresh)
+        info = item["info"]
+
+        url = info.get("thumburl") or info.get("url")
+        r = requests.get(url, headers=COMMONS_HEADERS, timeout=40)
+        r.raise_for_status()
+        img = Image.open(io.BytesIO(r.content)).convert("RGB")
+
+        meta    = info.get("extmetadata") or {}
+        artist  = _clean_meta((meta.get("Artist") or {}).get("value"), 40)
+        licence = _clean_meta((meta.get("LicenseShortName") or {}).get("value"), 24)
+        parts   = [f"Photo: {artist}" if artist else "Photo", licence, "Wikimedia Commons"]
+        credit  = " · ".join(p for p in parts if p)
+        return {"image": img, "credit": credit, "title": item["title"]}
+    except Exception as e:
+        print(f"[WARN] Campus photo fetch failed: {e}")
+        return None
+
+
+def cover_crop(img: Image.Image, w: int, h: int) -> Image.Image:
+    """Scale + center-crop so the photo fills w x h with no empty borders."""
+    iw, ih = img.size
+    scale  = max(w / iw, h / ih)
+    nw, nh = int(iw * scale) + 1, int(ih * scale) + 1
+    img    = img.resize((nw, nh), Image.LANCZOS)
+    left, top = (nw - w) // 2, (nh - h) // 2
+    return img.crop((left, top, left + w, top + h))
+
+
+def prepare_photo_background(photo: Image.Image, w: int, h: int) -> Image.Image:
+    """Crop the photo to the card size and darken it (more in the middle) so white text stays readable."""
+    base    = cover_crop(photo, w, h).convert("RGBA")
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    od      = ImageDraw.Draw(overlay)
+    for y in range(h):
+        mid = 1 - abs(2 * y / h - 1)            # 0 at top/bottom edges, 1 in the middle
+        od.line([(0, y), (w, y)], fill=(0, 0, 0, int(125 + 60 * mid)))
+    return Image.alpha_composite(base, overlay).convert("RGB")
+
+
 # ─── MAIN RENDER ──────────────────────────────────────────────────────────────
 
-def render(quote_data: dict, palette_idx: int = None) -> Image.Image:
+def render(quote_data: dict, palette_idx: int = None, photo: Image.Image = None, credit: str = "") -> Image.Image:
     w, h = IMG_W, IMG_H
 
     if palette_idx is None:
         palette_idx = random.randint(0, len(PALETTES) - 1)
     top, bottom, accent, text_col = PALETTES[palette_idx % len(PALETTES)]
 
-    # Background
-    img = make_gradient(w, h, top, bottom)
-    img = add_noise(img, 6)
+    # Background: campus photo (darkened) if given, otherwise the gradient
+    if photo is not None:
+        img = prepare_photo_background(photo, w, h)
+    else:
+        img = make_gradient(w, h, top, bottom)
+        img = add_noise(img, 6)
 
     draw = ImageDraw.Draw(img, "RGBA")
     geom = random.choice(["circles", "lines", "dots", "brackets", "corner_fills"])
@@ -333,14 +531,29 @@ def render(quote_data: dict, palette_idx: int = None) -> Image.Image:
     div_y = start_y + total_h + 35
     draw.rectangle([(w//2 - 50, div_y), (w//2 + 50, div_y + 3)], fill=(*accent, 200))
 
+    # ── FOOTER (only on photo cards): campus tag + photo credit ───────────
+    if photo is not None:
+        tag_font = load_font(FONT_BOLD, 26)
+        tag      = "IIT ROORKEE"
+        tw       = draw.textbbox((0, 0), tag, font=tag_font)[2]
+        draw.text(((w - tw) // 2, h - 118), tag, font=tag_font, fill=(*accent, 235))
+        if credit:
+            credit_path = FONT_REG if Path(FONT_REG).exists() else FONT_BOLD
+            for cs in (22, 20, 18, 16):
+                cfont = load_font(credit_path, cs)
+                cw    = draw.textbbox((0, 0), credit, font=cfont)[2]
+                if cw <= w - 120:
+                    break
+            draw.text(((w - cw) // 2, h - 70), credit, font=cfont, fill=(255, 255, 255, 185))
+
     return img
 
 
 # ─── ENTRY POINTS ─────────────────────────────────────────────────────────────
 
-def generate_today(category=None, save=True):
+def generate_today(category=None, save=True, use_photo=None):
     """Returns the saved image Path (save=True) or the PIL image (save=False)."""
-    global LAST_QUOTE
+    global LAST_QUOTE, LAST_PHOTO_CREDIT
 
     if not Path(FONT_BOLD).exists():
         raise FileNotFoundError(
@@ -351,18 +564,34 @@ def generate_today(category=None, save=True):
     day_seed = today.toordinal()
     pal_idx  = (day_seed * 7 + 3) % len(PALETTES)
 
-    print(f"[1/2] Generating quote (category: {category or 'auto'})...")
+    if use_photo is None:
+        use_photo = USE_CAMPUS_PHOTO
+
+    print(f"[1/3] Generating quote (category: {category or 'auto'})...")
     q = get_quote(category=category, day_seed=day_seed)
     LAST_QUOTE = str(q.get("quote", "")).replace("\\n", "\n")
     print(f"      → {LAST_QUOTE[:70]}...")
 
-    print("[2/2] Rendering...")
-    img = render(q, palette_idx=pal_idx)
+    photo, credit, photo_title = None, "", None
+    if use_photo:
+        print("[2/3] Fetching an IIT Roorkee photo from Wikimedia Commons...")
+        pick = fetch_campus_photo()
+        if pick:
+            photo, credit, photo_title = pick["image"], pick["credit"], pick["title"]
+            print(f"      → {photo_title}")
+        else:
+            print("[WARN] No campus photo available — using the gradient background")
+    LAST_PHOTO_CREDIT = credit if photo is not None else ""
+
+    print("[3/3] Rendering...")
+    img = render(q, palette_idx=pal_idx, photo=photo, credit=credit)
 
     if save:
         path = OUTPUT_DIR / f"motivation_{today.strftime('%Y-%m-%d')}.jpg"
         img.save(str(path), "JPEG", quality=92)
         print(f"      Saved → {path}")
+        if photo_title:
+            mark_campus_photo_sent(photo_title)
         return path
     return img
 
@@ -384,9 +613,11 @@ if __name__ == "__main__":
     p.add_argument("--preview",  type=int,  metavar="N")
     p.add_argument("--category", type=str,  default=None)
     p.add_argument("--no-save",  action="store_true")
+    p.add_argument("--no-photo", action="store_true", help="use the gradient background only")
     args = p.parse_args()
 
     if args.preview:
         generate_previews(args.preview)
     else:
-        generate_today(category=args.category, save=not args.no_save)
+        generate_today(category=args.category, save=not args.no_save,
+                       use_photo=False if args.no_photo else None)
