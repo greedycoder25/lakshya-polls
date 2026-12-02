@@ -2,8 +2,8 @@
 send_polls.py  —  Lakshya JEE 2027 Automation
 ===============================================
 Modes:
-  --mode=motivation  (8 AM daily)        → motivation quote IMAGE card → all groups
-                                           (falls back to a text quote if the image fails)
+  --mode=motivation  (8 AM daily)        → quote card on a random IIT Roorkee photo → all groups
+                                           (gradient background if no photo; text quote if the image fails)
   --mode=quiz        (1 PM Mon-Fri)      → intro + 5 PYQ polls → all groups
   --mode=checkin     (5 PM daily)        → daily checkin / Saturday weekly review
   --mode=solution    (10 PM Mon-Fri)     → 5 solution messages → all groups
@@ -883,12 +883,16 @@ def run_motivation():
         run_motivation_text()
         return
 
+    caption = "🌅 Good Morning, Lakshya JEE 2027! Make today count. 💪"
+    if getattr(generate_motivation, "LAST_PHOTO_CREDIT", ""):
+        caption += "\n📸 IIT Roorkee — this could be your campus."
+
     success = 0
     for group in GROUPS:
         log(f"Sending to {group['name']}...")
         if send_image_message(group, image_id, size_kb):
             success += 1
-            send_message(group, "🌅 Good Morning, Lakshya JEE 2027! Make today count. 💪")
+            send_message(group, caption)
 
     log(f"Motivation image results: {success}/{total} sent")
 
