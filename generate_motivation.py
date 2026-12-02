@@ -2,9 +2,14 @@
 generate_motivation.py
 ======================
 Generates a daily JEE motivation image:
-  1. Groq writes a high-quality English quote (no Hindi, no attribution, no branding)
-  2. Pillow renders it on a beautiful gradient with Montserrat font
+  1. Groq writes a high-quality quote (English / Hinglish, no attribution, no branding)
+  2. Pillow renders it on a gradient background with the Montserrat font
   3. Saves to motivation_images/ folder
+
+Needs in the repo root (next to this file):
+  Montserrat-Bold.ttf        (required)
+  Montserrat-Regular.ttf     (optional)
+  Montserrat-Italic.ttf      (optional)
 
 Usage:
   python generate_motivation.py              # today's image
@@ -12,7 +17,7 @@ Usage:
   python generate_motivation.py --category comeback_after_failure
 """
 
-import os, sys, json, random, math, argparse
+import os, sys, json, random, argparse
 from datetime import date
 from pathlib import Path
 from groq import Groq
@@ -21,6 +26,7 @@ from PIL import Image, ImageDraw, ImageFont
 # ─── CONFIG ────────────────────────────────────────────────────────────────────
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+GROQ_MODEL   = "openai/gpt-oss-120b"      # llama-3.3-70b-versatile is retired
 FONT_DIR     = Path(__file__).parent
 
 FONT_BOLD    = str(FONT_DIR / "Montserrat-Bold.ttf")
@@ -31,6 +37,9 @@ OUTPUT_DIR = Path(__file__).parent / "motivation_images"
 OUTPUT_DIR.mkdir(exist_ok=True)
 
 IMG_W, IMG_H = 1080, 1080
+
+# Filled in by generate_today() so the caller can log / email the quote text
+LAST_QUOTE = ""
 
 # ─── PALETTES ─────────────────────────────────────────────────────────────────
 # (top_color, bottom_color, accent_color, text_color)
@@ -120,42 +129,56 @@ RETURN: Only a raw JSON object. No markdown. No explanation.
   "style": "fierce" | "raw" | "poetic" | "darkly_honest" | "sharp"
 }"""
 
+DEMO_QUOTES = [
+    {"quote": "Your rank dropped 3000.\nYour parents said nothing.\nThat silence is the heaviest weight\nyou'll carry into an exam room.", "style": "raw"},
+    {"quote": "The integration you couldn't solve at midnight —\nthat's the one on JEE paper.\nSit back down.", "style": "fierce"},
+    {"quote": "Every topper in that rank list\nhad a night they wanted to quit.\nYou're in that night right now.\nStay.", "style": "poetic"},
+    {"quote": "The student who scores 99 percentile\ndoesn't work harder than you.\nThey waste less.", "style": "sharp"},
+    {"quote": "Not sleeping isn't dedication.\nUnderstanding the derivation is.\nKnow the difference.", "style": "sharp"},
+    {"quote": "Your mock test is a mirror.\nYou don't break the mirror\nbecause you don't like what you see.", "style": "darkly_honest"},
+]
+
 
 def get_quote(category: str = None, day_seed: int = None) -> dict:
+    """Returns {"quote": "...", "style": "..."}. Never raises — falls back to a demo quote."""
     if not GROQ_API_KEY:
-        # Demo fallback (no API key)
-        demos = [
-            {"quote": "Your rank dropped 3000.\nYour parents said nothing.\nThat silence is the heaviest weight\nyou'll carry into an exam room.", "style": "raw"},
-            {"quote": "The integration you couldn't solve at midnight —\nthat's the one on JEE paper.\nSit back down.", "style": "fierce"},
-            {"quote": "Every topper in that rank list\nhad a night they wanted to quit.\nYou're in that night right now.\nStay.", "style": "poetic"},
-            {"quote": "The student who scores 99 percentile\ndoesn't work harder than you.\nThey waste less.", "style": "sharp"},
-        ]
-        return random.choice(demos)
+        return random.choice(DEMO_QUOTES)
 
     client = Groq(api_key=GROQ_API_KEY)
     cat = category or random.choice(CATEGORIES)
 
     user_msg = f"""Write ONE quote for category: {cat}
-Variety seed: {day_seed or date.today().toordinal()}
+Date: {date.today().isoformat()}
+Variety seed: {random.randint(1, 10**6)}
 
 Remember: ENGLISH OR HINGLISH. Specific to JEE. No clichés. Make it hit."""
 
-    resp = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user",   "content": user_msg},
-        ],
-        temperature=0.88,
-        max_tokens=200,
-        response_format={"type": "json_object"},
-    )
-
-    raw = resp.choices[0].message.content.strip()
     try:
-        return json.loads(raw)
-    except Exception:
-        return {"quote": raw, "style": "fierce"}
+        resp = client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user",   "content": user_msg},
+            ],
+            temperature=1.0,
+            max_tokens=800,        # gpt-oss is a reasoning model: leave room for thinking tokens
+            response_format={"type": "json_object"},
+        )
+        raw = (resp.choices[0].message.content or "").strip()
+        if not raw:
+            print("[WARN] Groq returned an empty response — using a demo quote")
+            return random.choice(DEMO_QUOTES)
+        try:
+            data = json.loads(raw)
+        except Exception:
+            data = {"quote": raw, "style": "fierce"}
+        if str(data.get("quote", "")).strip():
+            return data
+        print("[WARN] Groq returned an empty quote — using a demo quote")
+    except Exception as e:
+        print(f"[WARN] Groq quote failed: {e}")
+
+    return random.choice(DEMO_QUOTES)
 
 
 # ─── GRADIENT HELPERS ─────────────────────────────────────────────────────────
@@ -189,9 +212,6 @@ def add_noise(img, intensity=7):
 
 
 def draw_accents(draw, w, h, accent, style):
-    a   = (*accent, 35)
-    a2  = (*accent, 20)
-
     if style == "circles":
         draw.ellipse([(w - 280, -130), (w + 80,  220)], outline=(*accent, 40), width=2)
         draw.ellipse([(w - 180, -30),  (w - 10,  140)], outline=(*accent, 25), width=1)
@@ -225,8 +245,8 @@ def draw_accents(draw, w, h, accent, style):
 
     elif style == "corner_fills":
         # Subtle filled triangles at corners
-        draw.polygon([(0,0),(0,120),(120,0)],       fill=(*accent, 18))
-        draw.polygon([(w,h),(w,h-120),(w-120,h)],   fill=(*accent, 18))
+        draw.polygon([(0, 0), (0, 120), (120, 0)],        fill=(*accent, 18))
+        draw.polygon([(w, h), (w, h-120), (w-120, h)],    fill=(*accent, 18))
 
     # Always: thin top accent bar
     draw.rectangle([(0, 0), (w, 6)], fill=(*accent, 220))
@@ -243,7 +263,7 @@ def wrap_text(text, font, draw, max_w):
     """Wrap text to fit max_w pixels."""
     result = []
     for para in text.split('\n'):
-        words  = para.split()
+        words = para.split()
         if not words:
             result.append("")
             continue
@@ -274,8 +294,8 @@ def render(quote_data: dict, palette_idx: int = None) -> Image.Image:
     img = make_gradient(w, h, top, bottom)
     img = add_noise(img, 6)
 
-    draw  = ImageDraw.Draw(img, "RGBA")
-    geom  = random.choice(["circles", "lines", "dots", "brackets", "corner_fills"])
+    draw = ImageDraw.Draw(img, "RGBA")
+    geom = random.choice(["circles", "lines", "dots", "brackets", "corner_fills"])
     draw_accents(draw, w, h, accent, geom)
 
     # ── OPENING QUOTE MARK ────────────────────────────────────────────────
@@ -283,11 +303,12 @@ def render(quote_data: dict, palette_idx: int = None) -> Image.Image:
     draw.text((85, 38), "\u201C", font=qfont, fill=(*accent, 95))
 
     # ── QUOTE TEXT ────────────────────────────────────────────────────────
-    quote  = quote_data.get("quote", "")
-    PADD   = 105
-    MAX_W  = w - PADD * 2
+    quote = str(quote_data.get("quote", "")).replace("\\n", "\n")
+    PADD  = 105
+    MAX_W = w - PADD * 2
 
     # Auto-size font to fit
+    fs, font_q, lines = 38, None, []
     for fs in [80, 72, 64, 56, 50, 44, 38]:
         font_q = load_font(FONT_BOLD, fs)
         lines  = wrap_text(quote, font_q, draw, MAX_W)
@@ -295,14 +316,14 @@ def render(quote_data: dict, palette_idx: int = None) -> Image.Image:
         if len(lines) * lh < h * 0.60 and len(lines) <= 9:
             break
 
-    lh        = fs + 18
-    total_h   = len(lines) * lh
-    start_y   = (h - total_h) // 2 - 30   # slightly above center
+    lh      = fs + 18
+    total_h = len(lines) * lh
+    start_y = (h - total_h) // 2 - 30   # slightly above center
 
     for i, line in enumerate(lines):
-        y    = start_y + i * lh
-        bw   = draw.textbbox((0, 0), line, font=font_q)[2]
-        x    = (w - bw) // 2
+        y  = start_y + i * lh
+        bw = draw.textbbox((0, 0), line, font=font_q)[2]
+        x  = (w - bw) // 2
         # Shadow
         draw.text((x + 3, y + 3), line, font=font_q, fill=(0, 0, 0, 85))
         # Text
@@ -318,20 +339,29 @@ def render(quote_data: dict, palette_idx: int = None) -> Image.Image:
 # ─── ENTRY POINTS ─────────────────────────────────────────────────────────────
 
 def generate_today(category=None, save=True):
+    """Returns the saved image Path (save=True) or the PIL image (save=False)."""
+    global LAST_QUOTE
+
+    if not Path(FONT_BOLD).exists():
+        raise FileNotFoundError(
+            "Montserrat-Bold.ttf is missing — upload it to the repo root next to generate_motivation.py"
+        )
+
     today    = date.today()
     day_seed = today.toordinal()
     pal_idx  = (day_seed * 7 + 3) % len(PALETTES)
 
     print(f"[1/2] Generating quote (category: {category or 'auto'})...")
     q = get_quote(category=category, day_seed=day_seed)
-    print(f"      → {q['quote'][:70]}...")
+    LAST_QUOTE = str(q.get("quote", "")).replace("\\n", "\n")
+    print(f"      → {LAST_QUOTE[:70]}...")
 
-    print(f"[2/2] Rendering...")
+    print("[2/2] Rendering...")
     img = render(q, palette_idx=pal_idx)
 
     if save:
         path = OUTPUT_DIR / f"motivation_{today.strftime('%Y-%m-%d')}.jpg"
-        img.save(str(path), "JPEG", quality=96)
+        img.save(str(path), "JPEG", quality=92)
         print(f"      Saved → {path}")
         return path
     return img
@@ -345,7 +375,7 @@ def generate_previews(n=6):
         img = render(q, palette_idx=i)
         path = OUTPUT_DIR / f"preview_{i+1:02d}.jpg"
         img.save(str(path), "JPEG", quality=94)
-        print(f"[{i+1}] {path}  — \"{q['quote'][:55]}...\"")
+        print(f"[{i+1}] {path}  — \"{str(q['quote'])[:55]}...\"")
     print("\nDone.")
 
 
