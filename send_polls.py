@@ -2,7 +2,8 @@
 send_polls.py  —  Lakshya JEE 2027 Automation
 ===============================================
 Modes:
-  --mode=motivation  (8 AM daily)        → motivation quote text → all groups
+  --mode=motivation  (8 AM daily)        → motivation quote IMAGE card → all groups
+                                           (falls back to a text quote if the image fails)
   --mode=quiz        (1 PM Mon-Fri)      → intro + 5 PYQ polls → all groups
   --mode=checkin     (5 PM daily)        → daily checkin / Saturday weekly review
   --mode=solution    (10 PM Mon-Fri)     → 5 solution messages → all groups
@@ -12,6 +13,9 @@ GitHub Secrets required:
   PW_TOKEN, GROQ_API_KEY, ALERT_EMAIL, GMAIL_APP_PWD
   GDRIVE_SA_JSON    — full JSON of Google service account key
   GDRIVE_FOLDER_ID  — ID of the Drive folder containing college photos
+
+Repo files needed for the motivation image:
+  generate_motivation.py, Montserrat-Bold.ttf   (and `pip install Pillow` in the workflow)
 """
 
 import os, sys, json, random, time, argparse, smtplib, traceback, re
@@ -24,15 +28,20 @@ from groq import Groq
 
 # ─── SECRETS ──────────────────────────────────────────────────────────────────
 
+# Clean the token: remove stray spaces/newlines and any "Bearer" prefix
+# (the header below adds "Bearer " itself).
 _raw_token = os.environ["PW_TOKEN"]
-PW_TOKEN   = "".join(_raw_token.split())      # remove spaces, newlines, tabs
+PW_TOKEN   = "".join(_raw_token.split())
 if PW_TOKEN.lower().startswith("bearer"):
-    PW_TOKEN = PW_TOKEN[6:]                   # drop "Bearer" prefix if present
+    PW_TOKEN = PW_TOKEN[6:]
+
 GROQ_API_KEY     = os.environ["GROQ_API_KEY"]
 ALERT_EMAIL      = os.environ.get("ALERT_EMAIL", "")
 GMAIL_APP_PWD    = os.environ.get("GMAIL_APP_PWD", "")
 GDRIVE_SA_JSON   = os.environ.get("GDRIVE_SA_JSON", "")
 GDRIVE_FOLDER_ID = os.environ.get("GDRIVE_FOLDER_ID", "")
+
+GROQ_MODEL = "openai/gpt-oss-120b"
 
 # ─── PW API CONFIG ────────────────────────────────────────────────────────────
 
@@ -53,6 +62,8 @@ HEADERS = {
 JSON_HEADERS = {**HEADERS, "Content-Type": "application/json"}
 
 # ─── GROUPS ───────────────────────────────────────────────────────────────────
+# To add a group: copy a line, give it a new name and paste its groupId and
+# conversationId from the group's URL on pw.live. Keep the trailing comma.
 
 GROUPS = [
     {"name": "Group 1", "groupId": "69d6e56f8acf407f27b722dd", "conversationId": "69d6e573dbea018d06e4e723"},
@@ -60,6 +71,7 @@ GROUPS = [
     {"name": "Group 3", "groupId": "69d6e56f8acf407f27b723a9", "conversationId": "69d6e573dbea018d06e4e726"},
     {"name": "Group 4", "groupId": "69d6e5708acf407f27b72475", "conversationId": "69d6e573dbea018d06e4e729"},
     {"name": "Group 5", "groupId": "69d6e5708acf407f27b72543", "conversationId": "69d6e573dbea018d06e4e72c"},
+    # {"name": "Group 6", "groupId": "PASTE_GROUP_ID_HERE", "conversationId": "PASTE_CONVERSATION_ID_HERE"},
 ]
 
 # ─── SUBJECT ROTATION ─────────────────────────────────────────────────────────
@@ -112,6 +124,14 @@ def save_json(path, data):
     Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def resp_text(resp) -> str:
+    """Safely read the text of a Groq response (reasoning models can return empty content)."""
+    try:
+        return (resp.choices[0].message.content or "").strip()
+    except Exception:
+        return ""
+
+
 # ─── GROQ JSON PARSING ────────────────────────────────────────────────────────
 
 def clean_latex(text: str) -> str:
@@ -158,7 +178,6 @@ def extract_questions_from_groq(raw: str) -> list:
                 break
 
         # Case 2: Groq used "question1", "question2"... keys
-        # e.g. {"question1": {...}, "question2": {...}}
         if not questions:
             numbered = []
             for key, val in parsed.items():
@@ -198,7 +217,7 @@ def extract_questions_from_groq(raw: str) -> list:
 
         # Validate question text
         if not q.get("question") or not str(q["question"]).strip():
-            log(f"[WARN] Rejected: missing question text")
+            log("[WARN] Rejected: missing question text")
             continue
 
         # Validate options
@@ -206,7 +225,6 @@ def extract_questions_from_groq(raw: str) -> list:
         if not isinstance(opts, list) or len(opts) < 4:
             log(f"[WARN] Rejected: bad options → {str(q.get('question',''))[:50]}")
             continue
-        # Check options are not empty placeholders
         if any(not str(o).strip() for o in opts[:4]):
             log(f"[WARN] Rejected: empty option → {str(q.get('question',''))[:50]}")
             continue
@@ -290,7 +308,8 @@ def upload_image(image_path: str) -> str:
     raise Exception(f"Upload failed: {r.status_code} {r.text[:300]}")
 
 
-def send_image_message(group, image_id, file_size_kb):
+def send_image_message(group, image_id, file_size_kb) -> bool:
+    """Returns True if the image was posted to the group."""
     payload = {
         "batchId":   BATCH_ID,
         "groupId":   group["groupId"],
@@ -300,6 +319,7 @@ def send_image_message(group, image_id, file_size_kb):
         "filePages": 0,
         "fileSize":  file_size_kb,
     }
+    ok = False
     try:
         r = requests.post(
             f"{BASE_URL}/v1/conversation/{group['conversationId']}/chat",
@@ -307,11 +327,13 @@ def send_image_message(group, image_id, file_size_kb):
         )
         if r.status_code in (200, 201):
             log(f"  ✅ Image sent → {group['name']}")
+            ok = True
         else:
             log(f"  ⚠️  Image failed → {group['name']}: {r.status_code} {r.text[:150]}")
     except Exception as e:
         log(f"  ❌ Image error → {group['name']}: {e}")
     time.sleep(1)
+    return ok
 
 
 # ─── PW: SEND POLL (TWO-STEP) ─────────────────────────────────────────────────
@@ -325,7 +347,7 @@ def send_poll(group, question):
         log(f"  ⚠️  Skipping malformed poll: {str(question.get('question',''))[:50]}")
         return
     if not question.get("question", "").strip():
-        log(f"  ⚠️  Skipping poll with empty question text")
+        log("  ⚠️  Skipping poll with empty question text")
         return
 
     # ── STEP 1: Create poll → get pollId ──────────────────────
@@ -386,6 +408,8 @@ def send_poll(group, question):
             log(f"  ✅ Poll sent → {group['name']}: {question['question'][:55]}...")
         else:
             log(f"  ⚠️  Poll chat failed → {group['name']}: {r2.status_code} {r2.text[:200]}")
+            # Show the full text so a profanity-filter false positive can be spotted
+            log(f"  [DEBUG] Full question text that failed: {question['question']}")
     except Exception as e:
         log(f"  ❌ Poll chat error → {group['name']}: {e}")
 
@@ -397,6 +421,7 @@ def send_poll(group, question):
 def get_questions_drive_filename() -> str:
     """Filename includes today's date — e.g. lakshya_questions_2026-08-07.json"""
     return f"lakshya_questions_{date.today()}.json"
+
 
 def get_drive_service(readonly=True):
     from google.oauth2 import service_account
@@ -410,7 +435,7 @@ def get_drive_service(readonly=True):
 
 
 def upload_json_to_drive(data: dict):
-    """Save questions JSON to a fixed file in Drive — overwrites each day."""
+    """Save questions JSON to a dated file in Drive."""
     import io
     from googleapiclient.http import MediaIoBaseUpload
 
@@ -446,7 +471,7 @@ def download_json_from_drive() -> dict:
     """Read today's questions JSON from Drive."""
     import io
 
-    service = get_drive_service(readonly=True)
+    service  = get_drive_service(readonly=True)
     filename = get_questions_drive_filename()
     results  = service.files().list(
         q=f"'{GDRIVE_FOLDER_ID}' in parents and name='{filename}' and trashed=false",
@@ -479,9 +504,8 @@ def list_drive_photos(service):
 
 def download_drive_photo(service, file_id, dest_path):
     from googleapiclient.http import MediaIoBaseDownload
-    import io
     request = service.files().get_media(fileId=file_id)
-    fh      = io.FileIO(dest_path, "wb")
+    fh      = open(dest_path, "wb")
     dl      = MediaIoBaseDownload(fh, request)
     done    = False
     while not done:
@@ -549,13 +573,13 @@ Return ONLY a JSON array of exactly 5 objects, no markdown, no backticks:
 
     try:
         resp = groq_client.chat.completions.create(
-            model="openai/gpt-oss-120b",
+            model=GROQ_MODEL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
             max_tokens=2000,
             response_format={"type": "json_object"},
         )
-        raw = resp.choices[0].message.content.strip()
+        raw = resp_text(resp)
         log(f"[DEBUG] Groq raw (first 150): {raw[:150]}")
         return extract_questions_from_groq(raw)
     except Exception as e:
@@ -566,7 +590,7 @@ Return ONLY a JSON array of exactly 5 objects, no markdown, no backticks:
 # ─── GROQ: INTRO MESSAGE ──────────────────────────────────────────────────────
 
 def generate_intro_message(subjects):
-    subject_str = ", ".join(subjects)
+    subject_str = ", ".join(sorted(set(subjects)))
     prompt = f"""Write a short energetic motivational message before a JEE daily quiz.
 
 Today's subjects: {subject_str}
@@ -581,16 +605,37 @@ Rules:
 - Don't use any quotes "" or ''
 
 Return ONLY the message text."""
-    resp = groq_client.chat.completions.create(
-        model="openai/gpt-oss-120b",
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.9,
-        max_tokens=150,
-    )
-    return resp.choices[0].message.content.strip()
+    try:
+        resp = groq_client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.9,
+            max_tokens=600,
+        )
+        text = resp_text(resp)
+        if text:
+            return text
+    except Exception as e:
+        log(f"[WARN] Intro generation failed: {e}")
+    return f"Aaj ka quiz: {subject_str}. Saare polls attempt karo aur apni taiyari check karo! 💪"
 
 
-# ─── GROQ: MOTIVATION QUOTE ───────────────────────────────────────────────────
+# ─── GROQ: MOTIVATION QUOTE (text fallback) ───────────────────────────────────
+
+FALLBACK_QUOTES = [
+    "Today is another chance to get closer to your IIT dream. Stay focused, stay consistent. You've got this! 💪",
+    "One chapter finished today is one less worry on exam day. Open the book and begin.",
+    "Your rank is being built by ordinary days like this one. Make today count.",
+    "Ten solved problems beat a hundred saved videos. Pick up the pen.",
+    "Someone out there is studying right now. Be that someone, every single day.",
+    "Small steps daily will look like a miracle on result day. Keep going.",
+    "The syllabus is big, but you only have to finish today's part. Start now.",
+]
+
+
+def todays_fallback_quote() -> str:
+    return FALLBACK_QUOTES[date.today().toordinal() % len(FALLBACK_QUOTES)]
+
 
 def generate_motivation_quote():
     system = """You write deeply authentic motivational quotes for JEE/IIT aspirants in ENGLISH ONLY.
@@ -615,22 +660,39 @@ Return ONLY JSON: {"quote": "quote text"}"""
         "iit_dream_visualization", "competition_mindset",
         "time_management", "mental_toughness",
     ]
-    cat = categories[date.today().toordinal() % len(categories)]
+    cat   = categories[date.today().toordinal() % len(categories)]
+    angle = random.choice([
+        "a specific scene: a desk, a mock result, a bus ride, a chai break",
+        "a short question asked directly to the student",
+        "a comparison between today and one year from now",
+        "a message from future-you who already cracked the exam",
+        "one blunt truth about rank lists and consistency",
+        "something a parent notices but never says out loud",
+    ])
     resp = groq_client.chat.completions.create(
-        model="openai/gpt-oss-120b",
+        model=GROQ_MODEL,
         messages=[
             {"role": "system", "content": system},
-            {"role": "user",   "content": f"Category: {cat}\nSeed: {date.today().toordinal()}"},
+            {"role": "user", "content": (
+                f"Category: {cat}\nAngle: {angle}\n"
+                f"Date: {date.today().isoformat()}\nSeed: {random.randint(1, 10**6)}\n"
+                "Write something very different from typical motivational quotes."
+            )},
         ],
-        temperature=0.88,
-        max_tokens=200,
+        temperature=1.0,
+        max_tokens=800,          # reasoning model: leave room for thinking tokens
         response_format={"type": "json_object"},
     )
-    raw = resp.choices[0].message.content.strip()
+    raw = resp_text(resp)
+    if not raw:
+        raise ValueError("Groq returned an empty response")
     try:
-        return json.loads(raw).get("quote", raw)
+        quote = str(json.loads(raw).get("quote", "")).strip()
     except Exception:
-        return raw
+        quote = raw
+    if not quote:
+        raise ValueError("Groq returned an empty quote")
+    return quote
 
 
 # ─── GROQ: COLLEGE CAPTION ────────────────────────────────────────────────────
@@ -648,13 +710,19 @@ Rules:
 - No hashtags
 
 Return ONLY the caption text."""
-    resp = groq_client.chat.completions.create(
-        model="openai/gpt-oss-120b",
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.92,
-        max_tokens=100,
-    )
-    return resp.choices[0].message.content.strip()
+    try:
+        resp = groq_client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.92,
+            max_tokens=600,
+        )
+        text = resp_text(resp)
+        if text:
+            return text
+    except Exception as e:
+        log(f"[WARN] Caption generation failed: {e}")
+    return "Yahi hai tumhara dream campus. Aaj ki mehnat kal ka admission hai! 🎓"
 
 
 # ─── GROQ: DAILY CHECKIN ──────────────────────────────────────────────────────
@@ -675,13 +743,19 @@ Rules:
 - End with invitation to reply
 
 Return ONLY the message text."""
-    resp = groq_client.chat.completions.create(
-        model="openai/gpt-oss-120b",
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.92,
-        max_tokens=200,
-    )
-    return resp.choices[0].message.content.strip()
+    try:
+        resp = groq_client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.92,
+            max_tokens=800,
+        )
+        text = resp_text(resp)
+        if text:
+            return text
+    except Exception as e:
+        log(f"[WARN] Check-in generation failed: {e}")
+    return "Hey everyone! Din kaisa ja raha hai? Aaj ka study target complete hua? Reply karke batao 😊"
 
 
 # ─── GROQ: WEEKLY REVIEW ──────────────────────────────────────────────────────
@@ -701,29 +775,36 @@ Rules:
 - Use Hinglish or English
 
 Return ONLY the message text."""
-    resp = groq_client.chat.completions.create(
-        model="openai/gpt-oss-120b",
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.92,
-        max_tokens=250,
-    )
-    return resp.choices[0].message.content.strip()
+    try:
+        resp = groq_client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.92,
+            max_tokens=800,
+        )
+        text = resp_text(resp)
+        if text:
+            return text
+    except Exception as e:
+        log(f"[WARN] Weekly review generation failed: {e}")
+    return "Week khatam! Is hafte ko 10 mein se kitna rate karoge? Jo bhi feel ho, honestly share karo — yahan sab safe hai 🙂"
 
 
 # ─── MODE: MOTIVATION (8 AM daily) ───────────────────────────────────────────
 
-def run_motivation():
-    log("=== MODE: MOTIVATION (8 AM) ===")
+def run_motivation_text():
+    """Text-only motivation message. Used as a fallback when the image card cannot be made."""
+    log("=== MODE: MOTIVATION — TEXT FALLBACK ===")
+    total = len(GROUPS)
 
-    # Try generating a quote, with fallback if PW blocks it
     quote = None
+    blocked_words = ["3 AM", "3AM", "doubt", "quit", "fail", "die", "kill", "blood"]
     for attempt in range(3):
         try:
             q = generate_motivation_quote()
-            # Pre-screen: avoid words PW commonly blocks
-            blocked_words = ["3 AM", "3AM", "doubt", "quit", "fail", "die", "kill", "blood"]
-            if any(w.lower() in q.lower() for w in blocked_words):
-                log(f"[WARN] Quote contains potentially blocked word, retrying... (attempt {attempt+1})")
+            # Whole-word match, so "studied" / "skills" are no longer rejected
+            if any(re.search(rf"\b{re.escape(w)}\b", q, re.IGNORECASE) for w in blocked_words):
+                log(f"[WARN] Quote contains a blocked word, retrying... (attempt {attempt+1})")
                 time.sleep(1)
                 continue
             quote = q
@@ -733,7 +814,7 @@ def run_motivation():
             time.sleep(1)
 
     if not quote:
-        quote = "Today is another chance to get closer to your IIT dream. Stay focused, stay consistent. You've got this! 💪"
+        quote = todays_fallback_quote()
         log("[WARN] Using fallback quote")
 
     log(f"Quote: {quote[:80]}...")
@@ -741,7 +822,6 @@ def run_motivation():
 
     success = 0
     fail    = 0
-    token_expired = False
 
     for group in GROUPS:
         log(f"Sending to {group['name']}...")
@@ -749,20 +829,21 @@ def run_motivation():
         if ok:
             success += 1
         else:
-            # Check if it's a token issue
-            fail += 1
-            # Try fallback if prohibited word
-            fallback = "🌅 Good Morning, Lakshya JEE 2027!\n\nStart strong today. Every problem you solve is one step closer to your IIT rank. Keep going! 💪"
-            ok2 = send_message(group, fallback)
-            if ok2:
+            # Retry once with a safe message in case the content filter blocked the quote
+            fallback = (
+                f"🌅 Good Morning, Lakshya JEE 2027!\n\n{todays_fallback_quote()}\n\n"
+                "— Keep going. Your IIT is waiting. 💪"
+            )
+            if send_message(group, fallback):
                 success += 1
-                fail -= 1
+            else:
+                fail += 1
 
-    log(f"Motivation results: {success}/5 sent, {fail}/5 failed")
+    log(f"Motivation results: {success}/{total} sent, {fail}/{total} failed")
 
     if success == 0:
         msg_alert = (
-            f"❌ Morning Motivation FAILED — 0/5 groups received the message.\n"
+            f"❌ Morning Motivation FAILED — 0/{total} groups received the message.\n"
             f"Most likely cause: PW_TOKEN expired.\n\n"
             f"Fix: pw.live → group → create poll → copy Authorization header → "
             f"GitHub Secrets → PW_TOKEN → Update\n\n"
@@ -775,13 +856,59 @@ def run_motivation():
         log("⚠️  Motivation sent to some groups.")
         send_alert(
             f"⚠️ Morning Motivation — {fail} groups failed",
-            f"Sent: {success}/5\nFailed: {fail}/5\nDate: {date.today()}\nQuote: {quote}"
+            f"Sent: {success}/{total}\nFailed: {fail}/{total}\nDate: {date.today()}\nQuote: {quote}"
         )
     else:
         log("✅ Motivation mode complete.")
         send_alert(
             "✅ Morning Motivation Sent",
-            f"Sent to all 5 groups.\nDate: {date.today()}\nQuote: {quote}"
+            f"Sent to all {total} groups.\nDate: {date.today()}\nQuote: {quote}"
+        )
+
+
+def run_motivation():
+    """8 AM: send today's quote IMAGE card to all groups (text fallback if the image fails)."""
+    log("=== MODE: MOTIVATION (8 AM) ===")
+    total = len(GROUPS)
+
+    # Build + upload the image once, reuse the imageId for every group
+    try:
+        import generate_motivation
+        img_path = generate_motivation.generate_today()
+        quote    = getattr(generate_motivation, "LAST_QUOTE", "")
+        size_kb  = max(1, Path(img_path).stat().st_size // 1024)
+        image_id = upload_image(str(img_path))
+    except Exception as e:
+        log(f"[WARN] Image card failed ({e}) — sending a text quote instead")
+        run_motivation_text()
+        return
+
+    success = 0
+    for group in GROUPS:
+        log(f"Sending to {group['name']}...")
+        if send_image_message(group, image_id, size_kb):
+            success += 1
+            send_message(group, "🌅 Good Morning, Lakshya JEE 2027! Make today count. 💪")
+
+    log(f"Motivation image results: {success}/{total} sent")
+
+    if success == 0:
+        send_alert(
+            "❌ Morning Motivation FAILED — Token likely expired",
+            f"0/{total} groups received the image.\n"
+            f"Fix: refresh PW_TOKEN in GitHub Secrets.\nDate: {date.today()}"
+        )
+        sys.exit(1)
+    elif success < total:
+        send_alert(
+            f"⚠️ Morning Motivation — {total - success} groups failed",
+            f"Sent: {success}/{total}\nDate: {date.today()}\nQuote: {quote}"
+        )
+    else:
+        log("✅ Motivation mode complete.")
+        send_alert(
+            "✅ Morning Motivation Sent",
+            f"Image sent to all {total} groups.\nDate: {date.today()}\nQuote: {quote}"
         )
 
 
@@ -789,6 +916,7 @@ def run_motivation():
 
 def run_quiz():
     log("=== MODE: QUIZ (1 PM) ===")
+    total_groups = len(GROUPS)
 
     history  = load_json(HISTORY_FILE, {"used": []})
     weekday  = date.today().weekday()
@@ -829,9 +957,9 @@ def run_quiz():
         save_json(TODAY_Q_FILE, partial)
         try:
             upload_json_to_drive(partial)
-        except Exception:
-            pass
-        log(f"💾 Saved {min(len(questions),5)} questions")
+        except Exception as e:
+            log(f"[WARN] Drive upload of questions skipped: {e}")
+        log(f"💾 Saved {min(len(questions), 5)} questions")
 
     if len(questions) < 3:
         msg = f"Quiz failed — only {len(questions)}/5 valid questions after {attempts} attempts."
@@ -856,10 +984,10 @@ def run_quiz():
         send_message(group, f"📢 {intro}")
         time.sleep(1)
         for i, q in enumerate(questions):
-            log(f"  Poll {i+1}/5 [{q.get('subject','')}]")
+            log(f"  Poll {i+1}/{len(questions)} [{q.get('subject','')}]")
             send_poll(group, q)
 
-    # Save questions locally — daily.yml will upload as artifact
+    # Save questions locally
     questions_data = {"date": str(date.today()), "questions": questions}
     save_json(TODAY_Q_FILE, questions_data)
     log(f"💾 Questions saved to {TODAY_Q_FILE}")
@@ -876,7 +1004,7 @@ def run_quiz():
     log("✅ Quiz mode complete.")
     send_alert(
         "✅ Polls Sent",
-        f"5 polls sent to all 5 groups.\nSubjects: {subjects}\nDate: {date.today()}\n\n"
+        f"{len(questions)} polls sent to all {total_groups} groups.\nSubjects: {subjects}\nDate: {date.today()}\n\n"
         + "\n".join(
             f"Q{i+1} [{q.get('subject','')}]: {q.get('question','')[:80]}"
             for i, q in enumerate(questions)
@@ -901,7 +1029,7 @@ def run_solution():
     if isinstance(raw_data, list):
         questions = raw_data
     elif isinstance(raw_data, dict):
-        questions = raw_data.get("questions", [])
+        questions  = raw_data.get("questions", [])
         saved_date = raw_data.get("date", "unknown")
         log(f"Questions from: {saved_date}")
     else:
@@ -935,7 +1063,7 @@ def run_solution():
             correct        = q.get("correct", 1)
             soln           = q.get("solution", "No solution available.")
             correct_letter = letters[correct - 1] if 1 <= correct <= 4 else "?"
-            correct_text   = opts[correct - 1] if opts else ""
+            correct_text   = opts[correct - 1] if opts and 1 <= correct <= len(opts) else ""
 
             sol_msg = (
                 f"Q{i+1} Solution [{subject}] {year_tag}\n"
@@ -971,17 +1099,16 @@ def run_solution():
 
 def run_checkin():
     log("=== MODE: CHECKIN (5 PM) ===")
+    total       = len(GROUPS)
     is_saturday = date.today().weekday() == 5
 
     if is_saturday:
         log("Saturday — generating weekly review...")
         message       = generate_weekly_review_message()
-        header        = "📊 Weekly Review Time!"
         email_subject = "✅ Weekly Review Sent"
     else:
         log("Generating daily checkin...")
         message       = generate_daily_checkin_message()
-        header        = ""
         email_subject = "✅ Daily Checkin Sent"
 
     log(f"Message: {message[:80]}...")
@@ -996,19 +1123,19 @@ def run_checkin():
         else:
             fail += 1
 
-    log(f"Checkin results: {success}/5 sent, {fail}/5 failed")
+    log(f"Checkin results: {success}/{total} sent, {fail}/{total} failed")
 
     if success == 0:
         log("❌ All groups failed — token likely expired")
         send_alert("❌ Checkin FAILED — Token likely expired",
-                   f"0/5 groups received checkin.\nFix: refresh PW_TOKEN in GitHub Secrets.\nDate: {date.today()}")
+                   f"0/{total} groups received checkin.\nFix: refresh PW_TOKEN in GitHub Secrets.\nDate: {date.today()}")
         sys.exit(1)
     elif fail > 0:
         send_alert(f"⚠️ Checkin — {fail} groups failed",
-                   f"Sent: {success}/5\nFailed: {fail}/5\nDate: {date.today()}")
+                   f"Sent: {success}/{total}\nFailed: {fail}/{total}\nDate: {date.today()}")
     else:
         log("✅ Checkin mode complete.")
-        send_alert(email_subject, f"Checkin sent to all 5 groups.\nDate: {date.today()}")
+        send_alert(email_subject, f"Checkin sent to all {total} groups.\nDate: {date.today()}")
 
 
 # ─── MODE: COLLEGE (3 PM Mon-Wed-Fri) ────────────────────────────────────────
@@ -1101,6 +1228,8 @@ def main():
             run_checkin()
         elif args.mode == "college":
             run_college()
+    except SystemExit:
+        raise
     except Exception as e:
         err = traceback.format_exc()
         log(f"❌ FATAL ERROR:\n{err}")
