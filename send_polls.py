@@ -7,7 +7,8 @@ Modes:
   --mode=quiz        (1 PM Mon-Fri)      → intro + 5 PYQ polls → all groups
   --mode=checkin     (5 PM daily)        → daily checkin / Saturday weekly review
   --mode=solution    (10 PM Mon-Fri)     → 5 solution messages → all groups
-  --mode=college     (3 PM Mon-Wed-Fri)  → random IIT campus photo → all groups
+  --mode=college     (3 PM Mon-Wed-Fri)  → random IIT Roorkee photo from the internet → all groups
+                                           (Google Drive folder is only a fallback)
 
 GitHub Secrets required:
   PW_TOKEN, GROQ_API_KEY, ALERT_EMAIL, GMAIL_APP_PWD
@@ -89,6 +90,7 @@ SUBJECT_MIXES = [
 HISTORY_FILE     = Path("history.json")
 TODAY_Q_FILE     = Path("todays_questions.json")
 SENT_PHOTOS_FILE = Path("sent_photos.json")
+SENT_COLLEGE_FILE = Path("sent_college_photos.json")   # internet photos already posted by college mode
 PDF_DIR          = Path("pdfs")
 
 # ─── HELPERS ──────────────────────────────────────────────────────────────────
@@ -1144,69 +1146,108 @@ def run_checkin():
 
 # ─── MODE: COLLEGE (3 PM Mon-Wed-Fri) ────────────────────────────────────────
 
-def run_college():
-    log("=== MODE: COLLEGE PHOTO (3 PM) ===")
-
+def _college_photo_from_drive(tmp_path: str):
+    """Fallback source: a random not-yet-sent photo from the Google Drive folder."""
     if not GDRIVE_SA_JSON or not GDRIVE_FOLDER_ID:
-        raise Exception("GDRIVE_SA_JSON or GDRIVE_FOLDER_ID secret is missing.")
+        raise Exception("No internet photo available and GDRIVE_SA_JSON / GDRIVE_FOLDER_ID are not set.")
 
     log("Connecting to Google Drive...")
     service    = get_drive_service()
     all_photos = list_drive_photos(service)
     log(f"Found {len(all_photos)} photos in Drive folder.")
-
     if not all_photos:
-        send_alert("⚠️ College Photo — No photos in Drive", "Add photos to the Drive folder.")
-        sys.exit(1)
+        raise Exception("No internet photo available and the Drive folder has no photos.")
 
     sent_data = load_json(SENT_PHOTOS_FILE, {"sent": []})
-    sent_ids  = set(sent_data.get("sent", []))
     all_ids   = {p["id"] for p in all_photos}
-    unsent    = [p for p in all_photos if p["id"] not in sent_ids]
-    log(f"Unsent photos: {len(unsent)} / {len(all_photos)}")
-
+    unsent    = [p for p in all_photos if p["id"] not in set(sent_data.get("sent", []))]
     if not unsent:
-        log("All photos sent — resetting cycle.")
-        send_alert(
-            "📸 College Photos — Cycle complete, restarting",
-            f"All {len(all_photos)} photos sent. Starting cycle again."
-        )
+        log("All Drive photos sent — resetting cycle.")
         sent_data["sent"] = []
         unsent = all_photos
 
     photo = random.choice(unsent)
-    log(f"Selected: {photo['name']}")
-
-    ext      = Path(photo["name"]).suffix or ".jpg"
-    tmp_path = f"college_photo{ext}"
     download_drive_photo(service, photo["id"], tmp_path)
-    file_size_kb = Path(tmp_path).stat().st_size // 1024
-    log(f"Downloaded: {tmp_path} ({file_size_kb} KB)")
+
+    def mark_sent():
+        sent_data["sent"].append(photo["id"])
+        sent_data["sent"] = [i for i in sent_data["sent"] if i in all_ids]
+        save_json(SENT_PHOTOS_FILE, sent_data)
+
+    return photo["name"], "", mark_sent
+
+
+def run_college():
+    """3 PM: post a random IIT Roorkee campus photo (from Wikimedia Commons) to all groups."""
+    log("=== MODE: COLLEGE PHOTO (3 PM) ===")
+    total    = len(GROUPS)
+    tmp_path = "college_photo.jpg"
+
+    photo_name, credit, mark_sent = "", "", None
+
+    # 1) Internet: Wikimedia Commons (free-licensed IIT Roorkee photos)
+    try:
+        import generate_motivation
+        pick = generate_motivation.fetch_campus_photo(sent_file=SENT_COLLEGE_FILE)
+    except Exception as e:
+        log(f"[WARN] Internet photo fetch failed: {e}")
+        pick = None
+
+    if pick:
+        pick["image"].save(tmp_path, "JPEG", quality=90)
+        photo_name = pick["title"].replace("File:", "")
+        credit     = pick["credit"]
+        mark_sent  = lambda: generate_motivation.mark_campus_photo_sent(pick["title"], SENT_COLLEGE_FILE)
+        log(f"Selected (internet): {photo_name}")
+    else:
+        # 2) Fallback: Google Drive folder (only if it is set up)
+        log("No internet photo — trying the Google Drive folder instead...")
+        try:
+            photo_name, credit, mark_sent = _college_photo_from_drive(tmp_path)
+            log(f"Selected (Drive): {photo_name}")
+        except Exception as e:
+            log(f"❌ {e}")
+            send_alert("❌ College Photo FAILED", f"{e}\nDate: {date.today()}")
+            sys.exit(1)
+
+    file_size_kb = max(1, Path(tmp_path).stat().st_size // 1024)
+    log(f"Photo file: {tmp_path} ({file_size_kb} KB)")
 
     log("Generating caption via Groq...")
-    caption = generate_college_caption(photo["name"])
+    caption = generate_college_caption(photo_name)
+    if credit:
+        caption += f"\n\n📸 {credit}"
     log(f"Caption: {caption}")
 
     log("Uploading to PW...")
     image_id = upload_image(tmp_path)
 
+    success = 0
     for group in GROUPS:
         log(f"Sending to {group['name']}...")
-        send_image_message(group, image_id, file_size_kb)
-        time.sleep(0.5)
-        send_message(group, caption)
-
-    sent_data["sent"].append(photo["id"])
-    sent_data["sent"] = [i for i in sent_data["sent"] if i in all_ids]
-    save_json(SENT_PHOTOS_FILE, sent_data)
-    log(f"Marked sent. Remaining: {len(all_photos) - len(sent_data['sent'])}/{len(all_photos)}")
+        if send_image_message(group, image_id, file_size_kb):
+            success += 1
+            time.sleep(0.5)
+            send_message(group, caption)
 
     Path(tmp_path).unlink(missing_ok=True)
-    log("✅ College photo mode complete.")
-    send_alert(
-        "✅ College Photo Sent",
-        f"Photo: {photo['name']}\nCaption: {caption}\nDate: {date.today()}"
-    )
+    log(f"College photo results: {success}/{total} sent")
+
+    if success == 0:
+        send_alert("❌ College Photo FAILED — Token likely expired",
+                   f"0/{total} groups received the photo.\nFix: refresh PW_TOKEN in GitHub Secrets.\nDate: {date.today()}")
+        sys.exit(1)
+
+    if mark_sent:
+        mark_sent()
+
+    if success < total:
+        send_alert(f"⚠️ College Photo — {total - success} groups failed",
+                   f"Sent: {success}/{total}\nPhoto: {photo_name}\nDate: {date.today()}")
+    else:
+        log("✅ College photo mode complete.")
+        send_alert("✅ College Photo Sent",
+                   f"Photo: {photo_name}\nCaption: {caption}\nDate: {date.today()}")
 
 
 # ─── MAIN ─────────────────────────────────────────────────────────────────────
