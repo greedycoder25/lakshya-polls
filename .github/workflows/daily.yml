@@ -53,15 +53,18 @@ jobs:
               *)                echo "MODE=motivation" >> $GITHUB_ENV ;;
             esac
           fi
-          echo "MODE=$MODE"
 
-      # ── Restore today's questions from cache (solution mode) ─────────────
+      # ── Restore the most recent questions of today (solution mode) ───────
+      # restore-keys picks the NEWEST cache that starts with today's prefix,
+      # so if quiz ran twice today, solutions match the second batch.
       - name: Restore questions cache
         if: env.MODE == 'solution'
         uses: actions/cache/restore@v4
         with:
           path: todays_questions.json
-          key: questions-${{ steps.date.outputs.today }}
+          key: questions-${{ steps.date.outputs.today }}-none
+          restore-keys: |
+            questions-${{ steps.date.outputs.today }}-
           fail-on-cache-miss: false
 
       - name: Run automation
@@ -75,12 +78,31 @@ jobs:
         run: |
           echo "Running in mode: $MODE"
           ls -la todays_questions.json 2>/dev/null || echo "No questions file yet"
-          python send_polls.py --mode=$MODE || true
+          python send_polls.py --mode=$MODE
 
       # ── Save today's questions to cache (quiz mode) ──────────────────────
+      # The run id makes the key unique, so running quiz twice in a day
+      # saves BOTH times (a plain date key can only be written once).
       - name: Save questions to cache
         if: always() && env.MODE == 'quiz'
         uses: actions/cache/save@v4
         with:
           path: todays_questions.json
-          key: questions-${{ steps.date.outputs.today }}
+          key: questions-${{ steps.date.outputs.today }}-${{ github.run_id }}
+
+      # ── Remember which photos / questions were already used ──────────────
+      - name: Save state files
+        if: always()
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for f in history.json sent_photos.json sent_campus_photos.json sent_college_photos.json; do
+            if [ -f "$f" ]; then git add "$f"; fi
+          done
+          if git diff --cached --quiet; then
+            echo "No state changes to save."
+          else
+            git commit -m "Update state files [skip ci]"
+            git pull --rebase origin ${{ github.ref_name }} || true
+            git push || echo "Could not push state files (non-fatal)."
+          fi
