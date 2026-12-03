@@ -1146,17 +1146,17 @@ def run_checkin():
 
 # ─── MODE: COLLEGE (3 PM Mon-Wed-Fri) ────────────────────────────────────────
 
-def _college_photo_from_drive(tmp_path: str):
+def _college_photo_from_drive(tmp_path: str, internet_error: str = ""):
     """Fallback source: a random not-yet-sent photo from the Google Drive folder."""
     if not GDRIVE_SA_JSON or not GDRIVE_FOLDER_ID:
-        raise Exception("No internet photo available and GDRIVE_SA_JSON / GDRIVE_FOLDER_ID are not set.")
+        raise Exception(f"No internet photo available (reason: {internet_error or 'unknown'}) and GDRIVE_SA_JSON / GDRIVE_FOLDER_ID are not set.")
 
     log("Connecting to Google Drive...")
     service    = get_drive_service()
     all_photos = list_drive_photos(service)
     log(f"Found {len(all_photos)} photos in Drive folder.")
     if not all_photos:
-        raise Exception("No internet photo available and the Drive folder has no photos.")
+        raise Exception(f"No internet photo available (reason: {internet_error or 'unknown'}) and the Drive folder has no photos.")
 
     sent_data = load_json(SENT_PHOTOS_FILE, {"sent": []})
     all_ids   = {p["id"] for p in all_photos}
@@ -1186,12 +1186,17 @@ def run_college():
     photo_name, credit, mark_sent = "", "", None
 
     # 1) Internet: Wikimedia Commons (free-licensed IIT Roorkee photos)
+    internet_error = ""
     try:
         import generate_motivation
         pick = generate_motivation.fetch_campus_photo(sent_file=SENT_COLLEGE_FILE)
+        if not pick:
+            internet_error = getattr(generate_motivation, "LAST_FETCH_ERROR", "") or "no photo returned"
     except Exception as e:
-        log(f"[WARN] Internet photo fetch failed: {e}")
+        internet_error = f"{type(e).__name__}: {e}"
         pick = None
+    if internet_error:
+        log(f"[WARN] Internet photo failed → {internet_error}")
 
     if pick:
         pick["image"].save(tmp_path, "JPEG", quality=90)
@@ -1203,7 +1208,7 @@ def run_college():
         # 2) Fallback: Google Drive folder (only if it is set up)
         log("No internet photo — trying the Google Drive folder instead...")
         try:
-            photo_name, credit, mark_sent = _college_photo_from_drive(tmp_path)
+            photo_name, credit, mark_sent = _college_photo_from_drive(tmp_path, internet_error)
             log(f"Selected (Drive): {photo_name}")
         except Exception as e:
             log(f"❌ {e}")
