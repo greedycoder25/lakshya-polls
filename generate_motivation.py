@@ -399,28 +399,28 @@ def _clean_meta(value, maxlen=60) -> str:
     return value[:maxlen]
 
 
-def _load_sent_campus() -> list:
+def _load_sent_campus(sent_file: Path = SENT_CAMPUS_FILE) -> list:
     try:
-        return list(json.loads(SENT_CAMPUS_FILE.read_text()).get("sent", []))
+        return list(json.loads(Path(sent_file).read_text()).get("sent", []))
     except Exception:
         return []
 
 
-def _save_sent_campus(sent: list):
+def _save_sent_campus(sent: list, sent_file: Path = SENT_CAMPUS_FILE):
     try:
-        SENT_CAMPUS_FILE.write_text(json.dumps({"sent": sent[-200:]}, ensure_ascii=False, indent=2))
+        Path(sent_file).write_text(json.dumps({"sent": sent[-200:]}, ensure_ascii=False, indent=2))
     except Exception as e:
-        print(f"[WARN] Could not save {SENT_CAMPUS_FILE}: {e}")
+        print(f"[WARN] Could not save {sent_file}: {e}")
 
 
-def mark_campus_photo_sent(title: str):
-    sent = _load_sent_campus()
+def mark_campus_photo_sent(title: str, sent_file: Path = SENT_CAMPUS_FILE):
+    sent = _load_sent_campus(sent_file)
     if title not in sent:
         sent.append(title)
-    _save_sent_campus(sent)
+    _save_sent_campus(sent, sent_file)
 
 
-def fetch_campus_photo():
+def fetch_campus_photo(sent_file: Path = SENT_CAMPUS_FILE):
     """
     Picks a random, not-yet-used IIT Roorkee photo from Wikimedia Commons.
     Returns {"image": PIL.Image, "credit": str, "title": str} or None on any failure.
@@ -431,10 +431,10 @@ def fetch_campus_photo():
         if not pool:
             return None
 
-        sent  = set(_load_sent_campus())
+        sent  = set(_load_sent_campus(sent_file))
         fresh = [p for p in pool if p["title"] not in sent]
         if not fresh:                       # everything used once — start a new cycle
-            _save_sent_campus([])
+            _save_sent_campus([], sent_file)
             fresh = pool
         item = random.choice(fresh)
         info = item["info"]
